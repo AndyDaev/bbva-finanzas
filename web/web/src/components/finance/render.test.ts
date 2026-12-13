@@ -92,6 +92,40 @@ describe("App renders every tab with data", () => {
     expect(html).not.toMatch(/\d+,\d{2}\s€/)
   })
 
+  it("review: week and month close, judged against the flexible cap", async () => {
+    const finance = useFinance()
+    finance.flexCap.value = 400
+    finance.reviewMode.value = "week"
+    const week = await renderTab("revision")
+    expect(week).toContain("Gasto flexible")
+    expect(week).toContain("Qué movió la semana")
+    expect(week).toContain("Lo que queda del mes")
+    finance.reviewMode.value = "cycle"
+    const month = await renderTab("revision")
+    expect(month).toContain("Semana a semana")
+    expect(month).toContain("Compromisos para")
+    finance.flexCap.value = null
+    finance.reviewMode.value = "week"
+  })
+
+  it("summary links to the weekly review and lists subscriptions added by hand", async () => {
+    const finance = useFinance()
+    const start = isoDate(new Date(new Date().getFullYear(), new Date().getMonth(), 1))
+    finance.manualRecurring.value = [{ id: "c", name: "Claude Pro", amount: 18, cadence: "monthly", day: 1, kind: "subscription", category: "Suscripciones", bankMatch: null, startsOn: start, endsOn: null }]
+    const storage = new Map<string, string>()
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => (key === "finanzas:fold:fijos" ? "1" : storage.get(key) ?? null),
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    })
+    const html = await renderTab("resumen")
+    vi.unstubAllGlobals()
+    finance.manualRecurring.value = []
+    expect(html).toContain("Esta semana")
+    expect(html).toContain("Claude Pro")
+    expect(html).toContain("A mano")
+  })
+
   it("trends, tickets and rules tabs render on their own", async () => {
     const { useFinance: use } = await import("@/lib/useFinance")
     const finance = use()

@@ -2,7 +2,8 @@ import Anthropic from "@anthropic-ai/sdk"
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod"
 import { z } from "zod"
 import { json } from "../../_lib/auth.js"
-import { ensureSchema, getMeta, readJson, setMeta } from "../../_lib/db.js"
+import { ensureSchema, readJson } from "../../_lib/db.js"
+import { countCall, loadUsage, overLimitFor, saveUsage, usageCost } from "../../_lib/aiUsage.js"
 
 /**
  * Reads a receipt photo with Claude (vision) and returns its products, each with a product
@@ -52,34 +53,18 @@ const INSTRUCTIONS = `Lee este ticket de compra español y extrae cada producto.
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024
 const MEDIA_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"])
 
-// ── Spending guard ──
-// Claude Haiku 5.5 list price, USD per million tokens (input / output).
-const PRICE_IN = 0.1
-const PRICE_OUT = 0.5
+// ── Spending guard (see _lib/aiUsage.js) ──
 /** Hard caps: one ticket costs about $0.001, so these keep the worst month well under $1. */
 export const LIMITS = { perDay: 20, perMonth: 150, usdPerMonth: 0.5 }
 /** Caps the answer of one call (a long receipt needs ~3,000 tokens): at most ~$0.003 per call. */
 const MAX_OUTPUT_TOKENS = 6000
+const FEATURE = "ai_usage"
 
-export function usageCost(usage) {
-  return (usage.input * PRICE_IN + usage.output * PRICE_OUT) / 1_000_000
-}
-
-async function loadUsage(db, month) {
-  const raw = await getMeta(db, `ai_usage:${month}`)
-  try {
-    return { scans: 0, input: 0, output: 0, days: {}, ...(raw ? JSON.parse(raw) : {}) }
-  } catch {
-    return { scans: 0, input: 0, output: 0, days: {} }
-  }
-}
+export { usageCost }
 
 /** Why a new scan is not allowed right now, or null. */
 export function overLimit(usage, day) {
-  if ((usage.days[day] || 0) >= LIMITS.perDay) return `Has llegado al máximo de ${LIMITS.perDay} tickets al día.`
-  if (usage.scans >= LIMITS.perMonth) return `Has llegado al máximo de ${LIMITS.perMonth} tickets este mes.`
-  if (usageCost(usage) >= LIMITS.usdPerMonth) return "Has llegado al tope de gasto de este mes en lectura de tickets."
-  return null
+  return overLimitFor(usage, day, LIMITS, { plural: "tickets", feature: "lectura de tickets" })
 }
 
 export async function onRequestPost(context) {
@@ -99,12 +84,11 @@ export async function onRequestPost(context) {
   const now = new Date().toISOString()
   const month = now.slice(0, 7)
   const day = now.slice(8, 10)
-  const usage = await loadUsage(db, month)
+  const usage = await loadUsage(db, FEATURE, month)
   const blocked = overLimit(usage, day)
   if (blocked) return json({ error: blocked }, { status: 429 })
-  usage.scans += 1
-  usage.days[day] = (usage.days[day] || 0) + 1
-  await setMeta(db, `ai_usage:${month}`, JSON.stringify(usage))
+  countCall(usage, day)
+  await saveUsage(db, FEATURE, month, usage)
 
   // One retry at most: every attempt is billed.
   const client = new Anthropic({ apiKey, maxRetries: 1, timeout: 60_000 })
@@ -126,7 +110,7 @@ export async function onRequestPost(context) {
     // Record what was spent (billed even when the answer is unusable).
     usage.input += response.usage.input_tokens
     usage.output += response.usage.output_tokens
-    await setMeta(db, `ai_usage:${month}`, JSON.stringify(usage))
+    await saveUsage(db, FEATURE, month, usage)
     if (response.stop_reason === "refusal") return json({ error: "No se pudo leer este ticket" }, { status: 422 })
     const ticket = response.parsed_output
     if (!ticket) return json({ error: "No se pudo leer este ticket" }, { status: 502 })

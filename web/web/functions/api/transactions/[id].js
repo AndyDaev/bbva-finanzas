@@ -24,3 +24,15 @@ export async function onRequestPatch(context) {
   const updatedAt = await setUpdatedAt(db)
   return json({ transaction: mapTransaction(row), updatedAt })
 }
+
+/** Only movements added by hand can be deleted; bank movements always stay. */
+export async function onRequestDelete(context) {
+  const db = context.env.DB
+  if (!db) return json({ error: "D1 no configurada" }, { status: 500 })
+  const id = String(context.params.id || "")
+  if (!id.startsWith("man_")) return json({ error: "Solo se pueden borrar movimientos añadidos a mano" }, { status: 400 })
+  await ensureSchema(db)
+  await db.prepare(`DELETE FROM transactions WHERE id = ?`).bind(id).run()
+  const updatedAt = await setUpdatedAt(db)
+  return json({ id, updatedAt })
+}

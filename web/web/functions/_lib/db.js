@@ -68,6 +68,32 @@ async function createSchema(db) {
       )
     `),
     db.prepare(`
+      CREATE TABLE IF NOT EXISTS manual_recurring (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        amount REAL NOT NULL,
+        cadence TEXT NOT NULL DEFAULT 'monthly',
+        day INTEGER NOT NULL DEFAULT 1,
+        kind TEXT NOT NULL DEFAULT 'subscription',
+        category TEXT NOT NULL,
+        bank_match TEXT,
+        starts_on TEXT NOT NULL,
+        ends_on TEXT,
+        created_at TEXT NOT NULL
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS commitments (
+        id TEXT PRIMARY KEY,
+        period TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        category TEXT,
+        target REAL,
+        text TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    `),
+    db.prepare(`
       CREATE TABLE IF NOT EXISTS meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -86,6 +112,7 @@ export function mapTransaction(row) {
     categoryLocked: Boolean(row.category_locked),
     account: row.account,
     balanceAfter: row.balance_after == null ? undefined : row.balance_after,
+    ...(String(row.id).startsWith("man_") ? { manual: true } : {}),
   }
 }
 
@@ -147,15 +174,63 @@ export async function loadRules(db) {
   return (rows.results || []).map(mapRule)
 }
 
+export function mapManualRecurring(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    amount: row.amount,
+    cadence: row.cadence === "yearly" ? "yearly" : "monthly",
+    day: Number(row.day) || 1,
+    kind: row.kind === "bill" ? "bill" : "subscription",
+    category: row.category,
+    bankMatch: row.bank_match || null,
+    startsOn: row.starts_on,
+    endsOn: row.ends_on || null,
+  }
+}
+
+export async function loadManualRecurring(db) {
+  const rows = await db.prepare(`SELECT * FROM manual_recurring ORDER BY created_at`).all()
+  return (rows.results || []).map(mapManualRecurring)
+}
+
+export function mapCommitment(row) {
+  return {
+    id: row.id,
+    period: row.period,
+    kind: row.kind,
+    category: row.category ?? null,
+    target: row.target ?? null,
+    text: row.text,
+  }
+}
+
+/** Weekly review goals: the flexible spending cap, commitments per cycle and the cycles already reviewed. */
+export async function loadReview(db) {
+  const [cap, commitmentRows, doneRows] = await Promise.all([
+    getMeta(db, "flex_cap"),
+    db.prepare(`SELECT * FROM commitments ORDER BY period, created_at`).all(),
+    db.prepare(`SELECT key FROM meta WHERE key LIKE 'review_done:%'`).all(),
+  ])
+  const flexCap = Number(cap)
+  return {
+    flexCap: cap != null && flexCap > 0 ? flexCap : null,
+    commitments: (commitmentRows.results || []).map(mapCommitment),
+    reviewedCycles: (doneRows.results || []).map((row) => row.key.slice("review_done:".length)).sort(),
+  }
+}
+
 export async function loadAll(db) {
   await ensureSchema(db)
-  const [txRows, tickets, budgets, rules, updatedAt, balanceRows] = await Promise.all([
+  const [txRows, tickets, budgets, rules, updatedAt, balanceRows, manualRecurring, review] = await Promise.all([
     db.prepare(`SELECT * FROM transactions ORDER BY date DESC, id DESC`).all(),
     loadTickets(db),
     loadBudgets(db),
     loadRules(db),
     getUpdatedAt(db),
     db.prepare(`SELECT key, value FROM meta WHERE key LIKE 'bank_balance:%'`).all(),
+    loadManualRecurring(db),
+    loadReview(db),
   ])
   // Bank's own balances per account (booked / available), saved on each sync.
   const bankBalances = {}
@@ -173,6 +248,8 @@ export async function loadAll(db) {
     rules,
     updatedAt,
     bankBalances,
+    manualRecurring,
+    ...review,
   }
 }
 

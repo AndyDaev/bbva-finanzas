@@ -102,6 +102,80 @@ export type RecurringCharge = {
   status: "stable" | "increase" | "new"
   /** Bills keep the house running (rent, utilities, phone, insurance); subscriptions are services you choose. */
   kind: "subscription" | "bill"
+  /** Added by hand (see ManualRecurring). */
+  manualId?: string
+  /** For one added by hand: the price you entered, when the bank charged something else. */
+  expectedAmount?: number
+}
+
+/**
+ * A subscription or bill added by hand. With `bankMatch` it is paid from BBVA and the movements
+ * whose text contains it are its charges; without it, it is paid elsewhere and its charges are
+ * generated as movements of the "Manual" account (see expandManualRecurring).
+ */
+export type ManualRecurring = {
+  id: string
+  name: string
+  amount: number
+  cadence: "monthly" | "yearly"
+  /** Day of the month it is charged (1–31; the last day for shorter months). */
+  day: number
+  kind: "subscription" | "bill"
+  category: string
+  bankMatch: string | null
+  startsOn: string
+  /** Cancelled from this date on (no charges after it). */
+  endsOn: string | null
+}
+
+export const MANUAL_ACCOUNT = "Manual"
+
+const manualChargePrefix = (id: string) => `rec_${id}_`
+
+/** Charge dates of a manual subscription, from its start up to `until` (inclusive). */
+export function manualChargeDates(item: ManualRecurring, until: string) {
+  const dates: string[] = []
+  const end = item.endsOn && item.endsOn < until ? item.endsOn : until
+  const step = item.cadence === "yearly" ? 12 : 1
+  for (let i = 0; i < 600; i += step) {
+    const month = monthKey(addMonths(`${monthKey(item.startsOn)}-01`, i))
+    const [y, m] = month.split("-").map(Number)
+    const date = `${month}-${String(Math.min(item.day, daysInMonth(y!, m! - 1))).padStart(2, "0")}`
+    if (date > end) break
+    if (date >= item.startsOn) dates.push(date)
+  }
+  return dates
+}
+
+/** Next charge strictly after `after`, or null when cancelled before it. */
+function nextManualCharge(item: ManualRecurring, after: string) {
+  const horizon = addMonths(after, item.cadence === "yearly" ? 13 : 2)
+  const next = manualChargeDates({ ...item, endsOn: null }, horizon).find((date) => date > after) ?? null
+  return next && (!item.endsOn || next <= item.endsOn) ? next : null
+}
+
+/** Movements for the manual subscriptions paid outside BBVA, one per charge up to today. */
+export function expandManualRecurring(items: ManualRecurring[], todayIso: string): Transaction[] {
+  return items
+    .filter((item) => !item.bankMatch)
+    .flatMap((item) =>
+      manualChargeDates(item, todayIso).map((date) => ({
+        id: `${manualChargePrefix(item.id)}${date}`,
+        date,
+        amount: -item.amount,
+        text: item.name,
+        category: item.category,
+        categoryLocked: true,
+        account: MANUAL_ACCOUNT,
+        manual: true,
+      })),
+    )
+}
+
+function matchesManual(item: ManualRecurring, tx: Transaction) {
+  if (tx.id?.startsWith(manualChargePrefix(item.id))) return true
+  const needle = item.bankMatch ? normalizeText(item.bankMatch) : ""
+  return Boolean(needle) && normalizeText(tx.text).includes(needle)
 }
 
 /** Cumulative spend by day of month: this month against the average of recent months. */
@@ -255,9 +329,9 @@ export function normalizeTransactions(transactions: Transaction[], rules: UserRu
 
 // ─────────────────────────── Aggregation ───────────────────────────
 
-type Kind = "transfer" | "savings" | "bizum" | "refund" | "income" | "expense"
+export type Kind = "transfer" | "savings" | "bizum" | "refund" | "income" | "expense"
 
-function classify(tx: Transaction): Kind {
+export function classify(tx: Transaction): Kind {
   const c = tx.category
   if (c === "Traspaso interno") return "transfer"
   if (c === "Ahorro") return "savings"
@@ -319,7 +393,7 @@ function add(map: Map<string, number>, key: string, value: number) {
   map.set(key, (map.get(key) || 0) + value)
 }
 
-function sum(values: Iterable<number>) {
+export function sum(values: Iterable<number>) {
   let total = 0
   for (const value of values) total += value
   return total
@@ -464,7 +538,7 @@ function clampedEntries(map: Map<string, number>) {
   return [...map.entries()].map(([name, value]) => [name, Math.max(0, value)] as const).filter(([, value]) => value > 0.009)
 }
 
-function median(values: number[]) {
+export function median(values: number[]) {
   if (!values.length) return 0
   const sorted = [...values].sort((a, b) => a - b)
   const mid = Math.floor(sorted.length / 2)
@@ -488,7 +562,7 @@ function completeMonths(months: Map<string, MonthAgg>, todayIso: string) {
 }
 
 const MIN_TREND_EUR = 15
-const SMALL_PURCHASE = 5
+export const SMALL_PURCHASE = 5
 
 // ──────────────────────────── Period view ────────────────────────────
 
@@ -796,12 +870,19 @@ type Charge = { date: string, amount: number }
  *  - yearly:  charges ~1 year apart with a similar price
  * Price changes are allowed (and reported) as long as recent charges agree.
  */
-export function detectRecurring(transactions: Transaction[], todayIso: string): RecurringCharge[] {
+export function detectRecurring(transactions: Transaction[], todayIso: string, manual: ManualRecurring[] = []): RecurringCharge[] {
   const byKey = new Map<string, { name: string, category: string, charges: Charge[] }>()
+  const manualCharges = new Map<string, Charge[]>(manual.map((item) => [item.id, []]))
   let latest = ""
   for (const tx of transactions) {
     if (tx.date > latest) latest = tx.date
     if (classify(tx) !== "expense") continue
+    // Charges of a subscription added by hand belong to it, not to automatic detection.
+    const owner = manual.find((item) => matchesManual(item, tx))
+    if (owner) {
+      manualCharges.get(owner.id)!.push({ date: tx.date, amount: -tx.amount })
+      continue
+    }
     // Everyday shopping is never a subscription; rent paid by transfer can be, so transfers stay in.
     if (["Efectivo", "Supermercado", "Restauración"].includes(tx.category)) continue
     const name = cleanName(tx.text)
@@ -893,6 +974,38 @@ export function detectRecurring(transactions: Transaction[], todayIso: string): 
       status,
     })
   }
+
+  // Added by hand: shown from the first charge (or before it), until cancelled.
+  for (const item of manual) {
+    if (item.endsOn && item.endsOn < todayIso) continue
+    const charges = [...manualCharges.get(item.id)!].sort((a, b) => a.date.localeCompare(b.date))
+    const last = charges[charges.length - 1]
+    const amount = last?.amount ?? item.amount
+    const previousAmount = charges.length > 1 ? median(charges.slice(-4, -1).map((c) => c.amount)) : item.amount
+    const monthly = item.cadence === "monthly" ? amount : amount / 12
+    const nextDate = nextManualCharge(item, last?.date ?? addDays(item.startsOn, -1)) ?? item.endsOn ?? todayIso
+    let status: RecurringCharge["status"] = charges.length <= 2 ? "new" : "stable"
+    if (charges.length > 1 && amount > previousAmount * 1.03 && amount - previousAmount >= 0.3) status = "increase"
+    result.push({
+      key: `manual:${item.id}`,
+      name: item.name,
+      category: item.category,
+      kind: item.kind,
+      cadence: item.cadence,
+      amount,
+      previousAmount,
+      monthly,
+      annual: monthly * 12,
+      count: charges.length,
+      months: new Set(charges.map((c) => monthKey(c.date))).size,
+      lastDate: last?.date ?? item.startsOn,
+      nextDate,
+      chargedThisMonth: Boolean(last && monthKey(last.date) === refMonth),
+      status,
+      manualId: item.id,
+      ...(last && Math.abs(last.amount - item.amount) >= 0.01 ? { expectedAmount: item.amount } : {}),
+    })
+  }
   return result.sort((a, b) => b.monthly - a.monthly)
 }
 
@@ -956,7 +1069,7 @@ export function buildDailyPace(transactions: Transaction[], todayIso: string): D
 
 /** Spending that happens once (not a daily habit): never projected over the rest of the month. */
 const LUMPY_CATEGORIES = new Set(["Transferencias", "Vivienda", "Impuestos y seguros", "Viajes", "Efectivo"])
-const LUMPY_AMOUNT = 100
+export const LUMPY_AMOUNT = 100
 
 function buildForecast(months: Map<string, MonthAgg>, recurring: RecurringCharge[], todayIso: string, transactions: Transaction[]): Forecast | null {
   const month = monthKey(todayIso)
@@ -1230,6 +1343,8 @@ export function analyze(input: {
   savingsAccounts?: string[]
   /** The bank's balances per account (booked / available), from the last sync. */
   bankBalances?: Record<string, BankBalance>
+  /** Subscriptions and bills added by hand. */
+  manualRecurring?: ManualRecurring[]
   from: string
   to: string
   today?: string
@@ -1270,7 +1385,7 @@ export function analyze(input: {
   const compare = comparePeriods(view, previousView, { from: calendar.toReal(prev.from), to: calendar.toReal(prev.to) })
 
   const all = aggregate(cycled, tickets, sortRules(rules), savingsContext(cycled, savingsAccounts))
-  const recurring = detectRecurring(input.transactions, todayIso)
+  const recurring = detectRecurring(input.transactions, todayIso, input.manualRecurring)
   const pace = buildDailyPace(cycled, today)
   const budgets = buildBudgetStatuses(input.budgets || [], all.months, today)
   const forecast = buildForecast(all.months, recurring, today, cycled)

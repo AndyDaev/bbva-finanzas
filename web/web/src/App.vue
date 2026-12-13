@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, ref } from "vue"
-import { ChartLineIcon, EllipsisIcon, HouseIcon, ListIcon } from "@lucide/vue"
+import { ClipboardCheckIcon, EllipsisIcon, HouseIcon, ListIcon } from "@lucide/vue"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import AppHeader from "@/components/finance/AppHeader.vue"
@@ -11,6 +11,7 @@ import KpiCards from "@/components/finance/KpiCards.vue"
 import LoginScreen from "@/components/finance/LoginScreen.vue"
 import MerchantsTab from "@/components/finance/MerchantsTab.vue"
 import MonthStrip from "@/components/finance/MonthStrip.vue"
+import ReviewTab from "@/components/finance/ReviewTab.vue"
 import SummaryTab from "@/components/finance/SummaryTab.vue"
 import TransactionsTab from "@/components/finance/TransactionsTab.vue"
 import { useFinance, type Tab } from "@/lib/useFinance"
@@ -24,6 +25,7 @@ const header = ref<InstanceType<typeof AppHeader> | null>(null)
 
 const tabs: Array<[Tab, string]> = [
   ["resumen", "Resumen"],
+  ["revision", "Revisión"],
   ["evolucion", "Evolución"],
   ["comercios", "Comercios"],
   ["movimientos", "Movimientos"],
@@ -34,8 +36,8 @@ const tabs: Array<[Tab, string]> = [
 // Mobile: the four most used places in a bottom bar, the rest under "Más".
 const bottomTabs = [
   { key: "resumen" as Tab, label: "Resumen", icon: HouseIcon },
+  { key: "revision" as Tab, label: "Revisión", icon: ClipboardCheckIcon },
   { key: "movimientos" as Tab, label: "Movimientos", icon: ListIcon },
-  { key: "evolucion" as Tab, label: "Evolución", icon: ChartLineIcon },
 ]
 const moreTabs = tabs.filter(([key]) => !bottomTabs.some((item) => item.key === key))
 const moreOpen = ref(false)
@@ -107,11 +109,12 @@ onMounted(init)
         </template>
 
         <template v-else>
-          <MonthStrip v-if="tab !== 'tickets' && tab !== 'reglas'" />
-          <FiltersBar v-if="tab !== 'tickets' && tab !== 'reglas'" />
+          <MonthStrip v-if="tab !== 'tickets' && tab !== 'reglas' && tab !== 'revision'" />
+          <FiltersBar v-if="tab !== 'tickets' && tab !== 'reglas' && tab !== 'revision'" />
           <KpiCards v-if="tab === 'resumen' || tab === 'evolucion'" />
 
           <SummaryTab v-if="tab === 'resumen'" @import-account="(name) => header?.openImport(name)" />
+          <ReviewTab v-else-if="tab === 'revision'" />
           <TrendsTab v-else-if="tab === 'evolucion'" />
           <MerchantsTab v-else-if="tab === 'comercios'" />
           <TransactionsTab v-else-if="tab === 'movimientos'" />

@@ -5,19 +5,24 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
-import { euro, euroWhole, formatDay, splitRecurring, type DailyPace } from "@/lib/money"
+import { euro, euroWhole, formatDay, labelMonth, MANUAL_ACCOUNT, splitRecurring, type DailyPace } from "@/lib/money"
 import { BUDGET_CATEGORIES, useFinance } from "@/lib/useFinance"
 import BankCard from "./BankCard.vue"
 import SavingsCard from "./SavingsCard.vue"
 import DeltaNote from "./DeltaNote.vue"
 import FoldSection from "./FoldSection.vue"
+import RecurringForm from "./RecurringForm.vue"
 import TodayCard from "./TodayCard.vue"
 
 const emit = defineEmits<{ "import-account": [name: string] }>()
 const {
   analysis, view, accounts, budgetDraft, categoryColors, savingsAccounts, selectedMonth, currentMonth, bankBalances,
   persistBudgets, copyChatgpt, clearLocal, openMerchant, openCategory,
+  weekReview, pendingClose, openReview,
 } = useFinance()
+const monthName = (label: string) => labelMonth(label).replace(/ de \d{4}$/, "")
+/** Accounts with movements from the bank (the "Manual" one has no balance to show). */
+const bankAccounts = computed(() => accounts.value.filter((item) => item.name !== MANUAL_ACCOUNT))
 
 const editingBudgets = ref(false)
 /** Pace and forecast describe the month in progress: hide them when looking at a past month. */
@@ -58,22 +63,33 @@ const recurringGroups = computed(() => {
     { key: "bills", title: "Recibos", hint: "Alquiler, suministros, teléfono, seguros", items: bills, monthly: total(bills), empty: "No hay recibos detectados." },
   ]
 })
-const topInsights = computed(() => analysis.value.insights.slice(0, 6))
 
 // One-line summaries shown on folded sections.
 const recurringSummary = computed(() =>
   recurringGroups.value.map((group) => `${group.items.length} ${group.title.toLowerCase()} · ${euroWhole.format(group.monthly)}/mes`).join(" · "),
 )
 const accountsSummary = computed(() => {
-  const total = accounts.value.reduce((sum, item) => sum + (item.balance ?? 0), 0)
-  return `${accounts.value.length} ${accounts.value.length === 1 ? "cuenta" : "cuentas"} · ${euroWhole.format(total)}`
+  const total = bankAccounts.value.reduce((sum, item) => sum + (item.balance ?? 0), 0)
+  return `${bankAccounts.value.length} ${bankAccounts.value.length === 1 ? "cuenta" : "cuentas"} · ${euroWhole.format(total)}`
 })
 </script>
 
 <template>
-  <div class="flex flex-wrap gap-2">
-    <Badge v-for="item in topInsights" :key="item" variant="secondary" class="whitespace-normal text-left">{{ item }}</Badge>
-  </div>
+  <!-- Weekly check in one line, and a nudge to close the month that just ended -->
+  <button type="button" class="glass flex w-full flex-wrap items-center justify-between gap-x-4 gap-y-1 rounded-2xl border border-white/[0.08] px-4 py-3 text-left text-sm hover:border-white/20" @click="openReview('week')">
+    <span>
+      <span class="mono-label mr-2">Esta semana</span>
+      <strong class="tabular-nums">{{ euroWhole.format(weekReview.total) }}</strong>
+      <template v-if="weekReview.allowance"> de {{ euroWhole.format(weekReview.allowance) }} flexibles</template>
+      <template v-else> flexibles<template v-if="weekReview.typical != null"> · tu semana media {{ euroWhole.format(weekReview.typical) }}</template></template>
+      <template v-if="weekReview.drivers[0] && weekReview.drivers[0].delta > 5"> · sube {{ weekReview.drivers[0].category }}</template>
+    </span>
+    <span class="text-xs text-muted-foreground">Revisar →</span>
+  </button>
+  <button v-if="pendingClose" type="button" class="flex w-full flex-wrap items-center justify-between gap-3 rounded-2xl border border-brand/40 px-4 py-3 text-left text-sm hover:border-brand" @click="openReview('cycle', pendingClose.label)">
+    <span><span class="capitalize">{{ monthName(pendingClose.label) }}</span> terminó: ciérralo en 2 minutos y elige qué cambias este mes.</span>
+    <span class="text-xs text-brand">Cerrar mes →</span>
+  </button>
 
   <TodayCard v-if="!viewingPastMonth" />
 
@@ -256,6 +272,8 @@ const accountsSummary = computed(() => {
               <span class="truncate">{{ item.name }}</span>
               <Badge v-if="item.status === 'increase'" variant="outline" class="border-bad/40 text-bad">▲ Sube {{ euro.format(item.amount - item.previousAmount) }}</Badge>
               <Badge v-else-if="item.status === 'new'" variant="outline">Nueva</Badge>
+              <Badge v-if="item.manualId" variant="outline" class="text-muted-foreground">A mano</Badge>
+              <Badge v-if="item.expectedAmount != null" variant="outline" class="border-warn/40 text-warn">Esperabas {{ euro.format(item.expectedAmount) }}</Badge>
             </p>
             <p class="text-xs text-muted-foreground">
               {{ item.category }} · {{ item.cadence === "yearly" ? "anual" : "mensual" }} · {{ item.count }} cobros ·
@@ -271,6 +289,7 @@ const accountsSummary = computed(() => {
       </CardContent>
     </Card>
   </section>
+  <RecurringForm />
   </FoldSection>
 
   <!-- Advice -->
@@ -348,7 +367,7 @@ const accountsSummary = computed(() => {
         </CardDescription>
       </CardHeader>
       <CardContent>
-        <div v-for="item in accounts" :key="item.name" class="flex items-center justify-between gap-3 border-t border-dashed border-white/10 py-2 first:border-0">
+        <div v-for="item in bankAccounts" :key="item.name" class="flex items-center justify-between gap-3 border-t border-dashed border-white/10 py-2 first:border-0">
           <div class="min-w-0">
             <p class="flex items-center gap-2 truncate font-medium">
               {{ item.name }}
@@ -369,7 +388,7 @@ const accountsSummary = computed(() => {
           </div>
           <Button size="sm" class="min-h-10" variant="ghost" @click="emit('import-account', item.name)">Importar Excel</Button>
         </div>
-        <Button v-if="accounts.length" variant="ghost" size="sm" class="mt-2" @click="clearLocal">Borrar copia local</Button>
+        <Button v-if="bankAccounts.length" variant="ghost" size="sm" class="mt-2" @click="clearLocal">Borrar copia local</Button>
       </CardContent>
     </Card>
   </FoldSection>

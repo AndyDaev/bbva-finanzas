@@ -22,8 +22,22 @@ import {
   ruleMatches,
   sortRules,
   suggestPattern,
+  addDays,
+  buildCycleReview,
+  buildWeekReview,
+  daysBetween,
+  detectPaydays,
+  estimateNextPayday,
+  expandManualRecurring,
+  flexibleItems,
+  reviewBrief,
+  weekStart,
+  weeklyAllowance,
   type BankBalance,
   type Budget,
+  type Commitment,
+  type CycleRange,
+  type ManualRecurring,
   type Transaction,
   type UserRule,
 } from "./money"
@@ -51,12 +65,19 @@ import {
   saveCache,
   saveRule,
   saveTicket,
+  addManualTransaction,
+  askReviewReading,
+  deleteManualRecurring,
+  deleteManualTransaction,
+  saveManualRecurring,
+  saveReviewGoals,
+  type ReviewReading,
   type StoreData,
   type StoredTicket,
 } from "./store"
 import { matchTransactions, parseTicketText, scanTicketImage, type TicketDraft } from "./tickets"
 
-export type Tab = "resumen" | "evolucion" | "comercios" | "tickets" | "movimientos" | "reglas"
+export type Tab = "revision" | "resumen" | "evolucion" | "comercios" | "tickets" | "movimientos" | "reglas"
 export type Period = "1m" | "3m" | "6m" | "1y" | "custom" | "month"
 
 export const BUDGET_CATEGORIES = [
@@ -102,6 +123,17 @@ const rules = ref<UserRule[]>([])
 const budgetDraft = ref<Record<string, string>>({})
 const updatedAt = ref<string | null>(null)
 const bankBalances = ref<Record<string, BankBalance>>({})
+const manualRecurring = ref<ManualRecurring[]>([])
+const flexCap = ref<number | null>(null)
+const commitments = ref<Commitment[]>([])
+const reviewedCycles = ref<string[]>([])
+/** Review tab: which view, and the week (Monday) / cycle (YYYY-MM) picked; null = the default one. */
+const reviewMode = ref<"week" | "cycle">("week")
+const reviewWeekStart = ref<string | null>(null)
+const reviewCycleLabel = ref<string | null>(null)
+/** Claude's readings by review key ("week:2026-12-07", "cycle:2026-11"), this session. */
+const readings = ref<Record<string, ReviewReading>>({})
+const readingBusy = ref(false)
 const notice = ref("")
 const busy = ref(false)
 const offline = ref(false)
@@ -149,7 +181,11 @@ try {
 // ───── Derived data ─────
 
 const sortedRules = computed(() => sortRules(rules.value))
-const normalized = computed(() => normalizeTransactions(transactions.value, rules.value))
+/** Today, refreshed every minute (the app can stay open across midnight). */
+const todayIso = computed(() => isoDate(new Date(now.value)))
+/** Bank movements plus the charges of subscriptions added by hand and paid outside BBVA. */
+const allTransactions = computed(() => [...transactions.value, ...expandManualRecurring(manualRecurring.value, todayIso.value)])
+const normalized = computed(() => normalizeTransactions(allTransactions.value, rules.value))
 const accountTx = computed(() =>
   account.value === "all" ? normalized.value : normalized.value.filter((tx) => tx.account === account.value),
 )
@@ -163,6 +199,7 @@ const analysis = computed(() =>
     rules: rules.value,
     savingsAccounts: savingsAccounts.value,
     bankBalances: bankBalances.value,
+    manualRecurring: manualRecurring.value,
     from: from.value,
     to: to.value,
   }),
@@ -250,6 +287,10 @@ function snapshot(): StoreData {
     rules: rules.value,
     updatedAt: updatedAt.value,
     bankBalances: bankBalances.value,
+    manualRecurring: manualRecurring.value,
+    flexCap: flexCap.value,
+    commitments: commitments.value,
+    reviewedCycles: reviewedCycles.value,
   }
 }
 
@@ -275,6 +316,10 @@ function applyData(data: StoreData) {
   rules.value = data.rules
   updatedAt.value = data.updatedAt || null
   bankBalances.value = data.bankBalances || {}
+  manualRecurring.value = data.manualRecurring || []
+  flexCap.value = data.flexCap ?? null
+  commitments.value = data.commitments || []
+  reviewedCycles.value = data.reviewedCycles || []
   syncBudgetDraft()
   saveCache(data)
   // Presets depend on the pay cycle we are in, which is only known once data is loaded.
@@ -352,6 +397,233 @@ function stepMonth(direction: -1 | 1) {
   const index = months.indexOf(current)
   const next = index < 0 ? months[0] : months[index - direction]
   if (next) applyMonth(next)
+}
+
+// ───── Weekly review and month close ─────
+
+/** Flexible spending over every account (the review is never filtered by account). */
+const flexItems = computed(() => flexibleItems(normalized.value, savingsAccounts.value, rules.value))
+
+/** Every cycle (or calendar month) with real dates, oldest first; the last one is open. */
+const cycleRanges = computed<CycleRange[]>(() => {
+  const today = todayIso.value
+  const first = normalized.value.reduce((min, tx) => (tx.date < min ? tx.date : min), today)
+  const calendar = cycleCalendar.value
+  const ranges = calendar.periods(`${calendar.toSynthetic(first).slice(0, 7)}-01`, calendar.toSynthetic(today)).map((range) => ({ ...range }))
+  const last = ranges[ranges.length - 1]
+  if (last) {
+    // The open cycle runs until the day before the next payday (or to the month end).
+    const [y, m] = last.label.split("-").map(Number)
+    // A missing payroll (or data not synced for a while) must not stretch it past a month.
+    const monthLater = addDays(addMonths(last.from, 1), -1)
+    const estimated = calendar.active
+      ? addDays(estimateNextPayday(detectPaydays(normalized.value), today).date, -1)
+      : `${last.label}-${String(daysInMonth(y!, m! - 1)).padStart(2, "0")}`
+    const end = estimated > monthLater ? monthLater : estimated
+    last.to = end > today ? end : today
+  }
+  return ranges
+})
+const openCycle = computed(() => cycleRanges.value[cycleRanges.value.length - 1] ?? null)
+const cycleDays = (range: CycleRange) => daysBetween(range.from, range.to) + 1
+const allowance = computed(() => (openCycle.value ? weeklyAllowance(flexCap.value, cycleDays(openCycle.value)) : null))
+
+const weekReview = computed(() => {
+  const today = todayIso.value
+  const start = reviewWeekStart.value ?? weekStart(today)
+  return buildWeekReview({ items: flexItems.value, start, today, allowance: allowance.value })
+})
+
+/** What is left of the cap in the open cycle, per day. */
+const capLeft = computed(() => {
+  const cycle = openCycle.value
+  if (!cycle || flexCap.value == null) return null
+  const today = todayIso.value
+  const spent = flexItems.value.filter((item) => item.date >= cycle.from && item.date <= today).reduce((total, item) => total + item.amount, 0)
+  const days = Math.max(1, daysBetween(today, cycle.to) + 1)
+  const remaining = flexCap.value - spent
+  return { spent, remaining, days, perDay: Math.max(0, remaining) / days, cycle }
+})
+
+/** Most recent closed cycle not reviewed yet (shown as a nudge). */
+const pendingClose = computed(() => {
+  const closed = cycleRanges.value[cycleRanges.value.length - 2]
+  if (!closed || reviewedCycles.value.includes(closed.label)) return null
+  return flexItems.value.some((item) => item.date >= closed.from && item.date <= closed.to) ? closed : null
+})
+
+const selectedCycle = computed(() => {
+  const label = reviewCycleLabel.value ?? pendingClose.value?.label ?? openCycle.value?.label
+  return cycleRanges.value.find((range) => range.label === label) ?? openCycle.value
+})
+
+const cycleReview = computed(() => {
+  const cycle = selectedCycle.value
+  if (!cycle) return null
+  const index = cycleRanges.value.indexOf(cycle)
+  return buildCycleReview({
+    items: flexItems.value,
+    cycle,
+    previous: cycleRanges.value.slice(Math.max(0, index - 3), index),
+    cap: flexCap.value,
+    today: todayIso.value,
+    recurring: analysis.value.recurring,
+    commitments: commitments.value,
+    nextPeriod: addMonths(`${cycle.label}-01`, 1).slice(0, 7),
+  })
+})
+
+/** Commitments of the cycle in progress, with how they are going. */
+const openCommitments = computed(() => {
+  const cycle = openCycle.value
+  if (!cycle) return []
+  if (cycleReview.value?.cycle.label === cycle.label) return cycleReview.value.commitments
+  return buildCycleReview({
+    items: flexItems.value,
+    cycle,
+    previous: [],
+    cap: flexCap.value,
+    today: todayIso.value,
+    recurring: analysis.value.recurring,
+    commitments: commitments.value,
+    nextPeriod: cycle.label,
+  }).commitments
+})
+
+function stepWeek(direction: -1 | 1) {
+  const next = addDays(weekReview.value.start, direction * 7)
+  if (next > todayIso.value) return
+  reviewWeekStart.value = next === weekStart(todayIso.value) ? null : next
+}
+
+function stepCycle(direction: -1 | 1) {
+  const ranges = cycleRanges.value
+  const index = selectedCycle.value ? ranges.indexOf(selectedCycle.value) : ranges.length - 1
+  const next = ranges[index + direction]
+  if (next) reviewCycleLabel.value = next.label
+}
+
+function openReview(mode: "week" | "cycle", cycleLabel?: string) {
+  reviewMode.value = mode
+  if (cycleLabel) reviewCycleLabel.value = cycleLabel
+  tab.value = "revision"
+  if (typeof window !== "undefined") window.scrollTo({ top: 0 })
+}
+
+async function updateGoals(body: Parameters<typeof saveReviewGoals>[0], offlineApply: () => void, message: string) {
+  return cloudOrLocal(
+    () => saveReviewGoals(body),
+    (result) => {
+      flexCap.value = result.flexCap
+      commitments.value = result.commitments
+      reviewedCycles.value = result.reviewedCycles
+      persist(result.updatedAt)
+      flash(message)
+    },
+    offlineApply,
+    "Guardado en local (sin nube).",
+  )
+}
+
+async function saveFlexCap(value: number | null) {
+  const cap = value != null && value > 0 ? Math.round(value) : null
+  await updateGoals({ flexCap: cap }, () => { flexCap.value = cap }, cap ? `Tope flexible: ${cap} € por mes.` : "Tope flexible quitado.")
+}
+
+/** Saves the commitments of one cycle and, optionally, closes a reviewed cycle and sets the next cap. */
+async function closeCycle(input: { reviewed?: string, period: string, items: Commitment[], flexCap?: number | null }) {
+  const items = input.items.map((item) => ({ ...item, period: input.period }))
+  await updateGoals(
+    { commitments: { period: input.period, items }, ...(input.reviewed ? { reviewed: input.reviewed } : {}), ...(input.flexCap !== undefined ? { flexCap: input.flexCap } : {}) },
+    () => {
+      commitments.value = [...commitments.value.filter((item) => item.period !== input.period), ...items]
+      if (input.reviewed) reviewedCycles.value = [...reviewedCycles.value, input.reviewed]
+      if (input.flexCap !== undefined) flexCap.value = input.flexCap
+    },
+    input.reviewed ? "Mes cerrado. Tus compromisos te esperan en la revisión semanal." : "Compromisos guardados.",
+  )
+}
+
+function reviewKey(kind: "week" | "cycle") {
+  return kind === "week" ? `week:${weekReview.value.start}` : `cycle:${cycleReview.value?.cycle.label}`
+}
+
+async function askReading(kind: "week" | "cycle", refresh = false) {
+  const review = kind === "week" ? weekReview.value : cycleReview.value
+  if (!review || readingBusy.value) return
+  readingBusy.value = true
+  try {
+    const key = reviewKey(kind)
+    const result = await askReviewReading(key, reviewBrief(review, kind), refresh)
+    readings.value = { ...readings.value, [key]: result.reading }
+  } catch (error) {
+    if (isUnauthorized(error)) return handleUnauthorized()
+    flash(error instanceof Error ? error.message : "No se pudo pedir la lectura.")
+  } finally {
+    readingBusy.value = false
+  }
+}
+
+// ───── Expenses and subscriptions added by hand ─────
+
+async function addManualExpense(input: { date: string, amount: number, text: string, category: string }) {
+  try {
+    const result = await addManualTransaction({ ...input, amount: -Math.abs(input.amount) })
+    transactions.value = [result.transaction, ...transactions.value]
+    persist(result.updatedAt)
+    offline.value = false
+    flash(`Gasto añadido: ${input.text}.`)
+    return true
+  } catch (error) {
+    if (isUnauthorized(error)) handleUnauthorized()
+    else flash(error instanceof Error ? error.message : "No se pudo añadir el gasto.")
+    return false
+  }
+}
+
+async function removeManualExpense(id: string) {
+  if (!window.confirm("¿Borrar este gasto añadido a mano?")) return
+  try {
+    const result = await deleteManualTransaction(id)
+    transactions.value = transactions.value.filter((tx) => tx.id !== id)
+    persist(result.updatedAt)
+    flash("Gasto borrado.")
+  } catch (error) {
+    if (isUnauthorized(error)) handleUnauthorized()
+    else flash(error instanceof Error ? error.message : "No se pudo borrar.")
+  }
+}
+
+async function upsertManualRecurring(item: Omit<ManualRecurring, "id"> & { id?: string }) {
+  const full: ManualRecurring = { ...item, id: item.id || `sub-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}` }
+  return cloudOrLocal(
+    () => saveManualRecurring(full),
+    (result) => {
+      manualRecurring.value = result.manualRecurring
+      persist(result.updatedAt)
+      flash(item.endsOn ? `${full.name}: dada de baja.` : `${full.name} guardada.`)
+    },
+    () => {
+      manualRecurring.value = [...manualRecurring.value.filter((entry) => entry.id !== full.id), full]
+    },
+    "Guardada en local (sin nube).",
+  )
+}
+
+async function removeManualRecurring(id: string) {
+  const item = manualRecurring.value.find((entry) => entry.id === id)
+  if (!window.confirm(`¿Borrar «${item?.name ?? "esta suscripción"}»? Sus cobros generados a mano desaparecen; los del banco se quedan.`)) return
+  await cloudOrLocal(
+    () => deleteManualRecurring(id),
+    (result) => {
+      manualRecurring.value = result.manualRecurring
+      persist(result.updatedAt)
+    },
+    () => {
+      manualRecurring.value = manualRecurring.value.filter((entry) => entry.id !== id)
+    },
+    "Borrada en local (sin nube).",
+  )
 }
 
 /** Home-screen shortcuts open the app with ?accion=ticket or ?accion=movimientos. */
@@ -527,7 +799,7 @@ async function doLogout() {
   }
   clearLocalData()
   await clearApiCaches()
-  applyData({ transactions: [], tickets: [], budgets: [], rules: [], updatedAt: null })
+  applyData({ transactions: [], tickets: [], budgets: [], rules: [], updatedAt: null, manualRecurring: [], flexCap: null, commitments: [], reviewedCycles: [] })
   clearLocalData()
   authed.value = false
   flash("Sesión cerrada.")
@@ -840,6 +1112,11 @@ export function useFinance() {
     flash, applyPeriod, applyMonth, stepMonth, init, doLogin, doLogout, importFiles, scanTicket, saveTicketDraft, removeTicket,
     persistBudgets, setCategory, unlockCategory, upsertRule, acceptSuggestion, removeRule, copyChatgpt,
     clearLocal, openMerchant, openCategory, exportForChatGpt, togglePrivacy,
+    // review
+    manualRecurring, flexCap, commitments, reviewedCycles, reviewMode, reviewWeekStart, reviewCycleLabel, readings, readingBusy,
+    flexItems, cycleRanges, openCycle, allowance, weekReview, capLeft, pendingClose, cycleReview, openCommitments, todayIso,
+    stepWeek, stepCycle, openReview, saveFlexCap, closeCycle, askReading, reviewKey,
+    addManualExpense, removeManualExpense, upsertManualRecurring, removeManualRecurring,
     // bank
     bank, bankBusy, activeBankSession, loadBank, connectBank, syncBank, renameBankAccount, disconnectBank,
   }

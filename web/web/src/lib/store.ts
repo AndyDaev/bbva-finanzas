@@ -1,4 +1,5 @@
-import type { BankBalance } from "./analysis"
+import type { BankBalance, ManualRecurring } from "./analysis"
+import type { Commitment } from "./review"
 import type { UserRule } from "./categorize"
 import type { Budget, Transaction } from "./ids"
 import type { TicketDraft } from "./tickets"
@@ -21,7 +22,15 @@ export type StoreData = {
   updatedAt: string | null
   /** The bank's balances per account (booked / available), saved on each sync. */
   bankBalances?: Record<string, BankBalance>
+  /** Subscriptions and bills added by hand. */
+  manualRecurring?: ManualRecurring[]
+  /** Review goals: cap on flexible spending per cycle, commitments, cycles already closed. */
+  flexCap?: number | null
+  commitments?: Commitment[]
+  reviewedCycles?: string[]
 }
+
+export type ReviewGoals = { flexCap: number | null, commitments: Commitment[], reviewedCycles: string[] }
 
 export type ImportStats = { inserted: number, updated: number, total: number }
 
@@ -39,6 +48,10 @@ function normalize(data: Partial<StoreData> | null | undefined): StoreData {
     rules: list<UserRule>(data?.rules),
     updatedAt: data?.updatedAt || null,
     bankBalances: data?.bankBalances && typeof data.bankBalances === "object" ? data.bankBalances : {},
+    manualRecurring: list<ManualRecurring>(data?.manualRecurring),
+    flexCap: typeof data?.flexCap === "number" && data.flexCap > 0 ? data.flexCap : null,
+    commitments: list<Commitment>(data?.commitments),
+    reviewedCycles: list<string>(data?.reviewedCycles),
   }
 }
 
@@ -140,6 +153,32 @@ export async function patchTransactionCategory(id: string, category: string, loc
     `/api/transactions/${encodeURIComponent(id)}`,
     send("PATCH", { category, locked }),
   )
+}
+
+export async function addManualTransaction(transaction: Pick<Transaction, "date" | "amount" | "text" | "category">) {
+  return api<{ transaction: Transaction, updatedAt: string }>("/api/transactions", send("POST", { transaction }))
+}
+
+export async function deleteManualTransaction(id: string) {
+  return api<{ id: string, updatedAt: string }>(`/api/transactions/${encodeURIComponent(id)}`, send("DELETE"))
+}
+
+export async function saveManualRecurring(item: ManualRecurring) {
+  return api<{ manualRecurring: ManualRecurring[], updatedAt: string }>("/api/recurring", send("PUT", { item }))
+}
+
+export async function deleteManualRecurring(id: string) {
+  return api<{ manualRecurring: ManualRecurring[], updatedAt: string }>(`/api/recurring/${encodeURIComponent(id)}`, send("DELETE"))
+}
+
+export async function saveReviewGoals(body: { flexCap?: number | null, commitments?: { period: string, items: Commitment[] }, reviewed?: string }) {
+  return api<ReviewGoals & { updatedAt: string }>("/api/review/goals", send("PUT", body))
+}
+
+export type ReviewReading = { lectura: string, sugerencias: Array<{ texto: string, ahorroEstimado: number | null }> }
+
+export async function askReviewReading(key: string, summary: unknown, refresh = false) {
+  return api<{ reading: ReviewReading, cached: boolean }>("/api/review/ai", send("POST", { key, summary, refresh }))
 }
 
 export async function saveRule(rule: UserRule) {

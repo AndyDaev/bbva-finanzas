@@ -9,6 +9,8 @@ export type Transaction = {
   balanceAfter?: number
   /** Bank date, when analysis moved `date` to the pay-cycle calendar. */
   realDate?: string
+  /** Added by hand (cash, another card) or generated from a subscription added by hand. */
+  manual?: boolean
 }
 
 export type Budget = {

@@ -6,10 +6,15 @@ import { Input } from "@/components/ui/input"
 import { XIcon } from "@lucide/vue"
 import { CATEGORY_OPTIONS, cleanName, euro, formatDay, maskNumbers, parseBankText } from "@/lib/money"
 import { useFinance } from "@/lib/useFinance"
+import ManualExpenseForm from "./ManualExpenseForm.vue"
 import TicketItems from "./TicketItems.vue"
 
 const PAGE = 100
-const { filtered, suggestion, setCategory, unlockCategory, acceptSuggestion, query, category, ticketByTx } = useFinance()
+const { filtered, suggestion, setCategory, unlockCategory, acceptSuggestion, query, category, ticketByTx, removeManualExpense } = useFinance()
+const adding = ref(false)
+/** Charges generated from a subscription added by hand: edited from the subscription, not here. */
+const generated = (tx: { id?: string }) => Boolean(tx.id?.startsWith("rec_"))
+const removable = (tx: { id?: string }) => Boolean(tx.id?.startsWith("man_"))
 /** Movement whose receipt is unfolded under it. */
 const openTicket = ref<string | null>(null)
 const ticketOf = (tx: { id?: string }) => (tx.id ? ticketByTx.value.get(tx.id) : undefined)
@@ -95,9 +100,14 @@ function onCategory(tx: (typeof filtered.value)[number], event: Event) {
     </CardContent>
   </Card>
 
+  <ManualExpenseForm v-if="adding" @done="adding = false" />
+
   <Card>
     <CardHeader>
-      <CardTitle>Movimientos</CardTitle>
+      <div class="flex flex-wrap items-start justify-between gap-2">
+        <CardTitle>Movimientos</CardTitle>
+        <Button v-if="!adding" size="sm" variant="outline" class="min-h-9" @click="adding = true">+ Gasto a mano</Button>
+      </div>
       <CardDescription>
         {{ visible.length }} movimientos · entradas {{ euro.format(totals.income) }} · salidas {{ euro.format(totals.expense) }}
         · cambia la categoría para fijarla
@@ -138,6 +148,8 @@ function onCategory(tx: (typeof filtered.value)[number], event: Event) {
               <td class="max-w-[320px] py-1.5 pr-3" :title="maskCard(tx.text)">
                 <span class="flex min-w-0 items-center gap-2">
                   <span class="truncate">{{ describe(tx.text).name }}</span>
+                  <span v-if="tx.manual" class="pill shrink-0 px-2 py-0.5 text-[0.7rem] text-muted-foreground">Manual</span>
+                  <button v-if="removable(tx)" type="button" class="shrink-0 text-[0.7rem] text-muted-foreground hover:text-bad" :aria-label="`Borrar ${describe(tx.text).name}`" @click="removeManualExpense(tx.id!)">Borrar</button>
                   <button v-if="ticketOf(tx)" type="button" class="pill shrink-0 px-2 py-0.5 text-[0.7rem]" :aria-expanded="openTicket === tx.id" @click="toggleTicket(tx.id)">🧾 Ticket</button>
                 </span>
                 <span v-if="describe(tx.text).detail" class="block truncate text-xs text-muted-foreground">{{ describe(tx.text).detail }}</span>
@@ -145,7 +157,8 @@ function onCategory(tx: (typeof filtered.value)[number], event: Event) {
               <td class="py-1.5 pr-3">
                 <div class="flex items-center gap-1">
                   <select
-                    class="h-9 w-[180px] rounded-md border bg-background px-2 text-sm"
+                    :disabled="generated(tx)"
+                    class="h-9 w-[180px] rounded-md border bg-background px-2 text-sm disabled:opacity-60"
                     :value="tx.category"
                     :aria-label="`Categoría de ${describe(tx.text).name}`"
                     @change="onCategory(tx, $event)"
@@ -154,7 +167,7 @@ function onCategory(tx: (typeof filtered.value)[number], event: Event) {
                     <option v-if="!CATEGORY_OPTIONS.includes(tx.category)" :value="tx.category">{{ tx.category }}</option>
                   </select>
                   <button
-                    v-if="tx.categoryLocked"
+                    v-if="tx.categoryLocked && !tx.manual"
                     type="button"
                     class="rounded px-1.5 py-1 text-xs text-muted-foreground hover:bg-muted"
                     title="Fijada a mano. Pulsa para volver a la categoría automática."
@@ -193,6 +206,7 @@ function onCategory(tx: (typeof filtered.value)[number], event: Event) {
                 <label class="relative shrink-0">
                   <span class="sr-only">Categoría de {{ describe(tx.text).name }}</span>
                   <select
+                    :disabled="generated(tx)"
                     class="pill h-7 max-w-[11rem] appearance-none truncate rounded-full pr-6 pl-2.5 text-xs"
                     :value="tx.category"
                     @change="onCategory(tx, $event)"
@@ -202,7 +216,9 @@ function onCategory(tx: (typeof filtered.value)[number], event: Event) {
                   </select>
                   <span class="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 text-[0.6rem] text-muted-foreground" aria-hidden="true">▼</span>
                 </label>
-                <button v-if="tx.categoryLocked" type="button" class="shrink-0 text-[0.7rem] text-muted-foreground" title="Volver a la categoría automática" @click="unlockCategory(tx)">✎ manual</button>
+                <button v-if="tx.categoryLocked && !tx.manual" type="button" class="shrink-0 text-[0.7rem] text-muted-foreground" title="Volver a la categoría automática" @click="unlockCategory(tx)">✎ manual</button>
+                <span v-if="tx.manual" class="pill shrink-0 px-2 py-0.5 text-[0.7rem] text-muted-foreground">Manual</span>
+                <button v-if="removable(tx)" type="button" class="shrink-0 text-[0.7rem] text-muted-foreground hover:text-bad" @click="removeManualExpense(tx.id!)">Borrar</button>
                 <button v-if="ticketOf(tx)" type="button" class="pill shrink-0 px-2 py-0.5 text-[0.7rem]" :aria-expanded="openTicket === tx.id" @click="toggleTicket(tx.id)">🧾 Ticket</button>
                 <span v-if="describe(tx.text).detail" class="min-w-0 truncate text-xs text-muted-foreground">{{ describe(tx.text).detail }}</span>
               </div>
